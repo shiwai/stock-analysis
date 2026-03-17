@@ -1,0 +1,9 @@
+{
+  "stocks": [
+    {"symbol": "600519", "market": "A", "note": "贵州茅台"},
+    {"symbol": "000858", "market": "A", "note": "五粮液"},
+    {"symbol": "002594", "market": "A", "note": "比亚迪"},
+    {"symbol": "00700", "market": "HK", "note": "腾讯控股"}
+  ],
+  "intervals": ["1d", "1h"]
+}
