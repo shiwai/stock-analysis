@@ -89,6 +89,7 @@ class StockAnalyzer:
         symbol: str,
         market: str = "A",
         intervals: Optional[List[str]] = None,
+        stock_name: Optional[str] = None,
     ) -> AnalysisResult:
         """
         分析指定股票。
@@ -98,6 +99,7 @@ class StockAnalyzer:
         symbol : str   股票代码
         market : str   "A" 或 "HK"
         intervals : list  周期列表，如 ["1d", "1h"]
+        stock_name : str  股票名称（可选，传入则跳过查询）
 
         Returns
         -------
@@ -109,8 +111,9 @@ class StockAnalyzer:
         market = Market.validate(market)
         norm_symbol = normalize_symbol(symbol, market)
 
-        # 1. 获取股票名称
-        stock_name = self.fetcher.fetch_stock_name(symbol, market)
+        # 1. 获取股票名称（优先使用传入的名称）
+        if not stock_name:
+            stock_name = self.fetcher.fetch_stock_name(symbol, market)
 
         # 2. 获取各周期数据
         data_dict = fetch_all_intervals(
@@ -249,7 +252,7 @@ def analyze_stock(
         raise ValueError("请指定 symbol 或 name 参数")
 
     analyzer = StockAnalyzer(config)
-    return analyzer.analyze(symbol, market, intervals)
+    return analyzer.analyze(symbol, market, intervals, stock_name=name)
 
 
 def analyze_batch(
@@ -279,9 +282,10 @@ def analyze_batch(
 
     for i, stock in enumerate(stocks, 1):
         sym = stock.get("symbol")
-        name = stock.get("name") or stock.get("note", "")
+        note = stock.get("note", "")
+        name = stock.get("name") or note
         market = stock.get("market", "A")
-        label = sym or name
+        label = note or sym or name
 
         logger.info(f"[{i}/{total}] 正在分析: {label}")
         print(f"\n[{i}/{total}] 正在分析: {label} ...")
@@ -292,7 +296,7 @@ def analyze_batch(
                 market=market,
                 intervals=intervals,
                 config=config,
-                name=name if not sym else None,
+                name=note if sym else (name or None),
             )
             results.append(result)
             print(f"  -> {result.name} ({result.symbol}): "
