@@ -1,32 +1,81 @@
 """
 股票技术分析系统 - 数据获取模块
-通过 yfinance 获取 A 股和港股的日线、小时线行情数据。
+通过 Tushare Pro 获取 A 股和港股的日线、小时线行情数据。
 """
 
 import logging
+import os
 from datetime import datetime, timedelta
 from typing import List, Optional, Tuple
 
 import pandas as pd
-import yfinance as yf
+import tushare as ts
 
 from config import DataConfig, DEFAULT_CONFIG
 from utils import (
     Market, Interval,
     normalize_symbol,
-    to_yfinance_symbol,
-    from_yfinance_symbol,
-    standardize_yfinance_df,
+    to_ts_code,
+    from_ts_code,
+    format_date,
+    standardize_tushare_df,
+    TUSHARE_DAILY_MAP, TUSHARE_MIN_MAP, TUSHARE_HK_DAILY_MAP,
 )
 
 logger = logging.getLogger(__name__)
 
 
+def _load_token() -> str:
+    """
+    加载 Tushare token，优先级:
+    1. 环境变量 TUSHARE_TOKEN
+    2. .env 文件
+    3. tushare 本地缓存 (ts.set_token 设置过的)
+    """
+    token = os.environ.get("TUSHARE_TOKEN", "").strip()
+    if token:
+        return token
+
+    # 尝试从 .env 文件读取
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("TUSHARE_TOKEN="):
+                    token = line.split("=", 1)[1].strip()
+                    if token:
+                        return token
+
+    return ""
+
+
+def _get_pro_api():
+    """获取 Tushare Pro API 实例"""
+    token = _load_token()
+    if not token:
+        raise RuntimeError(
+            "未找到 Tushare token。请设置环境变量 TUSHARE_TOKEN 或在 .env 文件中配置。"
+        )
+    # set_token 全局设置，pro_bar() 等 SDK 函数需要
+    ts.set_token(token)
+    return ts.pro_api(token)
+
+
 class DataFetcher:
-    """行情数据获取器，基于 yfinance"""
+    """行情数据获取器，基于 Tushare Pro"""
 
     def __init__(self, config: Optional[DataConfig] = None):
         self.config = config or DEFAULT_CONFIG.data
+        self._pro = None
+        self._stock_basic_cache: Optional[pd.DataFrame] = None
+        self._hk_basic_cache: Optional[pd.DataFrame] = None
+
+    @property
+    def pro(self):
+        if self._pro is None:
+            self._pro = _get_pro_api()
+        return self._pro
 
     # ----------------------------------------------------------
     # 公共入口
@@ -40,96 +89,184 @@ class DataFetcher:
     ) -> pd.DataFrame:
         """
         获取指定股票的行情数据，返回列名已标准化的 DataFrame。
-
-        Parameters
-        ----------
-        symbol : str  股票代码（原始输入，内部自动转换为 yfinance 格式）
-        market : str  "A" 或 "HK"
-        interval : str  "1d" 或 "1h"
-
-        Returns
-        -------
-        pd.DataFrame  标准化后的行情数据，按日期升序排列
         """
         market = Market.validate(market)
         interval = Interval.validate(interval)
-        yf_symbol = to_yfinance_symbol(symbol, market)
+        ts_code = to_ts_code(symbol, market)
 
-        if interval == Interval.DAILY:
-            return self._fetch_daily(yf_symbol)
+        if market == Market.A_SHARE:
+            if interval == Interval.DAILY:
+                return self._fetch_a_daily(ts_code)
+            else:
+                return self._fetch_a_hourly(ts_code)
         else:
-            return self._fetch_hourly(yf_symbol)
+            if interval == Interval.DAILY:
+                return self._fetch_hk_daily(ts_code)
+            else:
+                return self._fetch_hk_hourly(ts_code)
 
     def fetch_stock_name(self, symbol: str, market: str) -> str:
-        """获取股票名称"""
+        """获取股票中文名称"""
         market = Market.validate(market)
-        yf_symbol = to_yfinance_symbol(symbol, market)
         try:
-            ticker = yf.Ticker(yf_symbol)
-            info = ticker.info
-            # 优先 shortName，再 longName
-            name = info.get("shortName") or info.get("longName") or yf_symbol
-            return name
+            if market == Market.A_SHARE:
+                return self._get_a_share_name(symbol)
+            else:
+                return self._get_hk_name(symbol)
         except Exception as e:
             logger.warning(f"获取股票名称失败: {e}")
             return normalize_symbol(symbol, market)
 
     # ----------------------------------------------------------
-    # 日线
+    # A 股日线 (使用 pro_bar 支持复权)
     # ----------------------------------------------------------
 
-    def _fetch_daily(self, yf_symbol: str) -> pd.DataFrame:
-        """获取日线数据"""
-        end = datetime.now()
-        start = end - timedelta(days=self.config.daily_lookback_days)
+    def _fetch_a_daily(self, ts_code: str) -> pd.DataFrame:
+        """获取 A 股日线数据"""
+        end = format_date(datetime.now())
+        start = format_date(
+            datetime.now() - timedelta(days=self.config.daily_lookback_days)
+        )
 
         try:
-            ticker = yf.Ticker(yf_symbol)
-            df = ticker.history(
-                start=start.strftime("%Y-%m-%d"),
-                end=end.strftime("%Y-%m-%d"),
-                interval="1d",
-                repair=True,
+            df = self.pro.daily(
+                ts_code=ts_code,
+                start_date=start,
+                end_date=end,
             )
         except Exception as e:
-            raise RuntimeError(f"获取 {yf_symbol} 日线数据失败: {e}") from e
+            raise RuntimeError(f"获取 {ts_code} 日线数据失败: {e}") from e
 
         if df is None or df.empty:
-            raise ValueError(f"股票 {yf_symbol} 日线数据为空，请检查代码是否正确")
+            raise ValueError(f"股票 {ts_code} 日线数据为空，请检查代码是否正确")
 
-        df = standardize_yfinance_df(df)
-        return df
+        return standardize_tushare_df(df, TUSHARE_DAILY_MAP)
 
     # ----------------------------------------------------------
-    # 小时线
+    # A 股小时线
     # ----------------------------------------------------------
 
-    def _fetch_hourly(self, yf_symbol: str) -> pd.DataFrame:
-        """获取 60 分钟线数据（yfinance 小时线最多回溯 730 天）"""
-        end = datetime.now()
-        # yfinance 1h 数据最多 730 天，取配置值和 730 的较小值
-        lookback = min(self.config.hourly_lookback_days, 729)
-        start = end - timedelta(days=lookback)
+    def _fetch_a_hourly(self, ts_code: str) -> pd.DataFrame:
+        """获取 A 股 60 分钟线数据"""
+        end_dt = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        start_dt = (
+            datetime.now() - timedelta(days=self.config.hourly_lookback_days)
+        ).strftime("%Y-%m-%d %H:%M:%S")
 
         try:
-            ticker = yf.Ticker(yf_symbol)
-            df = ticker.history(
-                start=start.strftime("%Y-%m-%d"),
-                end=end.strftime("%Y-%m-%d"),
-                interval="1h",
-                repair=True,
+            df = self.pro.stk_mins(
+                ts_code=ts_code,
+                freq="60min",
+                start_date=start_dt,
+                end_date=end_dt,
             )
         except Exception as e:
-            raise RuntimeError(f"获取 {yf_symbol} 小时线数据失败: {e}") from e
+            raise RuntimeError(
+                f"获取 {ts_code} 小时线数据失败 (stk_mins 需要 5000 积分): {e}"
+            ) from e
 
         if df is None or df.empty:
-            raise ValueError(f"股票 {yf_symbol} 小时线数据为空")
+            raise ValueError(f"股票 {ts_code} 小时线数据为空")
 
-        df = standardize_yfinance_df(df)
-        return df
+        return standardize_tushare_df(df, TUSHARE_MIN_MAP)
 
     # ----------------------------------------------------------
-    # 按名称搜索股票代码
+    # 港股日线
+    # ----------------------------------------------------------
+
+    def _fetch_hk_daily(self, ts_code: str) -> pd.DataFrame:
+        """获取港股日线数据"""
+        end = format_date(datetime.now())
+        start = format_date(
+            datetime.now() - timedelta(days=self.config.daily_lookback_days)
+        )
+
+        try:
+            df = self.pro.hk_daily(
+                ts_code=ts_code,
+                start_date=start,
+                end_date=end,
+            )
+        except Exception as e:
+            raise RuntimeError(f"获取港股 {ts_code} 日线数据失败: {e}") from e
+
+        if df is None or df.empty:
+            raise ValueError(
+                f"港股 {ts_code} 日线数据为空（hk_daily 需要 2000 积分）"
+            )
+
+        return standardize_tushare_df(df, TUSHARE_HK_DAILY_MAP)
+
+    # ----------------------------------------------------------
+    # 港股小时线
+    # ----------------------------------------------------------
+
+    def _fetch_hk_hourly(self, ts_code: str) -> pd.DataFrame:
+        """获取港股 60 分钟线数据"""
+        end_dt = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        start_dt = (
+            datetime.now() - timedelta(days=self.config.hourly_lookback_days)
+        ).strftime("%Y-%m-%d %H:%M:%S")
+
+        try:
+            df = self.pro.hk_mins(
+                ts_code=ts_code,
+                freq="60min",
+                start_date=start_dt,
+                end_date=end_dt,
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"获取港股 {ts_code} 小时线数据失败: {e}"
+            ) from e
+
+        if df is None or df.empty:
+            raise ValueError(f"港股 {ts_code} 小时线数据为空")
+
+        return standardize_tushare_df(df, TUSHARE_MIN_MAP)
+
+    # ----------------------------------------------------------
+    # 股票名称（支持中文）
+    # ----------------------------------------------------------
+
+    def _get_a_share_name(self, symbol: str) -> str:
+        if self._stock_basic_cache is None:
+            try:
+                self._stock_basic_cache = self.pro.stock_basic(
+                    exchange="",
+                    list_status="L",
+                    fields="ts_code,symbol,name",
+                )
+            except Exception:
+                # 积分不足时降级
+                return normalize_symbol(symbol, Market.A_SHARE)
+
+        code = normalize_symbol(symbol, Market.A_SHARE)
+        ts_code = to_ts_code(symbol, Market.A_SHARE)
+        row = self._stock_basic_cache[
+            self._stock_basic_cache["ts_code"] == ts_code
+        ]
+        if not row.empty:
+            return str(row.iloc[0]["name"])
+        return code
+
+    def _get_hk_name(self, symbol: str) -> str:
+        if self._hk_basic_cache is None:
+            try:
+                self._hk_basic_cache = self.pro.hk_basic()
+            except Exception:
+                return normalize_symbol(symbol, Market.HK)
+
+        ts_code = to_ts_code(symbol, Market.HK)
+        row = self._hk_basic_cache[
+            self._hk_basic_cache["ts_code"] == ts_code
+        ]
+        if not row.empty:
+            return str(row.iloc[0]["name"])
+        return normalize_symbol(symbol, Market.HK)
+
+    # ----------------------------------------------------------
+    # 按名称搜索
     # ----------------------------------------------------------
 
     def search_by_name(
@@ -138,54 +275,63 @@ class DataFetcher:
         market: Optional[str] = None,
     ) -> List[Tuple[str, str, str]]:
         """
-        根据股票名称搜索，返回匹配结果列表。
-
-        Parameters
-        ----------
-        name : str     股票名称关键词，如 "茅台"、"腾讯"、"moutai"
-        market : str   限定市场 "A"/"HK"，为 None 时搜索所有
+        根据股票中文名称模糊搜索，返回匹配结果列表。
 
         Returns
         -------
-        list of (code, stock_name, market)  如 [("600519", "KWEICHOW MOUTAI", "A")]
+        list of (code, stock_name, market)
         """
         results: List[Tuple[str, str, str]] = []
 
-        try:
-            search = yf.Search(name, max_results=20)
-            quotes = search.quotes if hasattr(search, 'quotes') else []
-        except Exception as e:
-            logger.warning(f"yfinance 搜索失败: {e}")
-            return results
+        markets_to_search = (
+            [Market.validate(market)] if market else [Market.A_SHARE, Market.HK]
+        )
 
-        for q in quotes:
-            yf_sym = q.get("symbol", "")
-            short_name = q.get("shortname") or q.get("longname") or yf_sym
-            exchange = q.get("exchange", "")
+        for mkt in markets_to_search:
+            try:
+                if mkt == Market.A_SHARE:
+                    results.extend(self._search_a_share(name))
+                else:
+                    results.extend(self._search_hk(name))
+            except Exception as e:
+                logger.warning(f"搜索 {mkt} 市场失败: {e}")
 
-            # 筛选 A 股和港股
-            is_a_share = yf_sym.endswith(".SS") or yf_sym.endswith(".SZ")
-            is_hk = yf_sym.endswith(".HK")
+        return results[:10]
 
-            if not is_a_share and not is_hk:
-                continue
+    def _search_a_share(self, name: str) -> List[Tuple[str, str, str]]:
+        if self._stock_basic_cache is None:
+            try:
+                self._stock_basic_cache = self.pro.stock_basic(
+                    exchange="",
+                    list_status="L",
+                    fields="ts_code,symbol,name",
+                )
+            except Exception as e:
+                logger.warning(f"获取 A 股列表失败 (可能积分不足): {e}")
+                return []
 
-            code, mkt = from_yfinance_symbol(yf_sym)
+        mask = self._stock_basic_cache["name"].str.contains(name, na=False)
+        matched = self._stock_basic_cache[mask].head(10)
+        return [
+            (row["symbol"], row["name"], Market.A_SHARE)
+            for _, row in matched.iterrows()
+        ]
 
-            if market and Market.validate(market) != mkt:
-                continue
+    def _search_hk(self, name: str) -> List[Tuple[str, str, str]]:
+        if self._hk_basic_cache is None:
+            try:
+                self._hk_basic_cache = self.pro.hk_basic()
+            except Exception as e:
+                logger.warning(f"获取港股列表失败 (可能积分不足): {e}")
+                return []
 
-            results.append((code, short_name, mkt))
-
-        # 去重
-        seen = set()
-        deduped = []
-        for item in results:
-            if item[0] not in seen:
-                seen.add(item[0])
-                deduped.append(item)
-
-        return deduped[:10]
+        mask = self._hk_basic_cache["name"].str.contains(name, na=False)
+        matched = self._hk_basic_cache[mask].head(10)
+        results = []
+        for _, row in matched.iterrows():
+            code = str(row["ts_code"]).replace(".HK", "")
+            results.append((code, row["name"], Market.HK))
+        return results
 
 
 def fetch_all_intervals(
@@ -196,10 +342,6 @@ def fetch_all_intervals(
 ) -> dict[str, pd.DataFrame]:
     """
     批量获取多个周期的数据。
-
-    Returns
-    -------
-    dict  键为 interval（如 "1d"），值为 DataFrame
     """
     fetcher = DataFetcher(config)
     result: dict[str, pd.DataFrame] = {}

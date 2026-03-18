@@ -5,5 +5,5 @@
     {"symbol": "002594", "market": "A", "note": "比亚迪"},
     {"symbol": "00700", "market": "HK", "note": "腾讯控股"}
   ],
-  "intervals": ["1d", "1h"]
+  "intervals": ["1d"]
 }

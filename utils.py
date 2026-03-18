@@ -48,7 +48,7 @@ class Interval:
 def normalize_a_share_symbol(symbol: str) -> str:
     """
     标准化 A 股代码为 6 位纯数字。
-    支持输入: "600519", "sh600519", "SH600519", "600519.SH", "600519.SS"
+    支持输入: "600519", "sh600519", "600519.SH", "600519.SS"
     """
     symbol = symbol.strip().upper()
     for prefix in ("SH", "SZ", "BJ"):
@@ -65,7 +65,7 @@ def normalize_a_share_symbol(symbol: str) -> str:
 
 def normalize_hk_symbol(symbol: str) -> str:
     """
-    标准化港股代码为纯数字（去前缀后缀）。
+    标准化港股代码为 5 位纯数字（左补零）。
     支持输入: "00700", "700", "0700", "HK00700", "0700.HK"
     """
     symbol = symbol.strip().upper()
@@ -78,7 +78,7 @@ def normalize_hk_symbol(symbol: str) -> str:
     symbol = symbol.strip()
     if not symbol.isdigit():
         raise ValueError(f"无效的港股代码: {symbol}，应为纯数字")
-    return symbol.zfill(4)
+    return symbol.zfill(5)
 
 
 def normalize_symbol(symbol: str, market: str) -> str:
@@ -90,38 +90,37 @@ def normalize_symbol(symbol: str, market: str) -> str:
         return normalize_hk_symbol(symbol)
 
 
-def to_yfinance_symbol(symbol: str, market: str) -> str:
+def to_ts_code(symbol: str, market: str) -> str:
     """
-    将标准化代码转换为 yfinance 格式。
+    将标准化代码转换为 Tushare ts_code 格式。
 
-    A 股: 6xxxxx → 6xxxxx.SS (沪), 0xxxxx/3xxxxx/002xxx → xxxxxx.SZ (深)
-    港股: 0700 → 0700.HK
+    A 股: 6xxxxx → 600519.SH (沪), 0xxxxx/3xxxxx → 000858.SZ (深)
+    港股: 00700 → 00700.HK
     """
     market = Market.validate(market)
     symbol = normalize_symbol(symbol, market)
 
     if market == Market.A_SHARE:
-        # 沪市: 6xx, 9xx 开头; 深市: 0xx, 1xx, 2xx, 3xx 开头
         if symbol.startswith(("6", "9")):
-            return f"{symbol}.SS"
+            return f"{symbol}.SH"
         else:
             return f"{symbol}.SZ"
     else:
         return f"{symbol}.HK"
 
 
-def from_yfinance_symbol(yf_symbol: str) -> tuple[str, str]:
+def from_ts_code(ts_code: str) -> tuple[str, str]:
     """
-    从 yfinance 格式解析出 (纯数字代码, 市场)。
-    "600519.SS" → ("600519", "A")
-    "0700.HK"  → ("0700", "HK")
+    从 Tushare ts_code 解析出 (纯数字代码, 市场)。
+    "600519.SH" → ("600519", "A")
+    "00700.HK"  → ("00700", "HK")
     """
-    if yf_symbol.endswith(".SS") or yf_symbol.endswith(".SZ"):
-        return yf_symbol.split(".")[0], Market.A_SHARE
-    elif yf_symbol.endswith(".HK"):
-        return yf_symbol.split(".")[0], Market.HK
+    if ts_code.endswith(".SH") or ts_code.endswith(".SZ"):
+        return ts_code.split(".")[0], Market.A_SHARE
+    elif ts_code.endswith(".HK"):
+        return ts_code.split(".")[0], Market.HK
     else:
-        return yf_symbol, Market.A_SHARE
+        return ts_code, Market.A_SHARE
 
 
 # ============================================================
@@ -137,42 +136,55 @@ def format_datetime(dt: datetime) -> str:
 
 
 # ============================================================
-# yfinance DataFrame 列名映射
+# Tushare DataFrame 标准化
 # ============================================================
 
-# yfinance 返回的列名 → 标准列名
-YFINANCE_COLUMN_MAP = {
-    "Open": "open",
-    "Close": "close",
-    "High": "high",
-    "Low": "low",
-    "Volume": "volume",
+# Tushare 日线返回的列名 → 标准列名
+TUSHARE_DAILY_MAP = {
+    "trade_date": "date",
+    "open": "open",
+    "close": "close",
+    "high": "high",
+    "low": "low",
+    "vol": "volume",
+    "amount": "amount",
+    "pct_chg": "pct_change",
+}
+
+# Tushare 分钟线返回的列名 → 标准列名
+TUSHARE_MIN_MAP = {
+    "trade_time": "date",
+    "open": "open",
+    "close": "close",
+    "high": "high",
+    "low": "low",
+    "vol": "volume",
+    "amount": "amount",
+}
+
+# 港股日线列名映射
+TUSHARE_HK_DAILY_MAP = {
+    "trade_date": "date",
+    "open": "open",
+    "close": "close",
+    "high": "high",
+    "low": "low",
+    "vol": "volume",
+    "amount": "amount",
+    "pct_chg": "pct_change",
 }
 
 
-def standardize_yfinance_df(df: pd.DataFrame) -> pd.DataFrame:
-    """将 yfinance 返回的 DataFrame 转换为标准格式"""
+def standardize_tushare_df(df: pd.DataFrame, column_map: dict) -> pd.DataFrame:
+    """将 Tushare 返回的 DataFrame 转换为标准格式"""
     df = df.copy()
-    df.rename(columns=YFINANCE_COLUMN_MAP, inplace=True)
+    rename_map = {k: v for k, v in column_map.items() if k in df.columns}
+    df.rename(columns=rename_map, inplace=True)
 
-    # yfinance 的 DatetimeIndex → date 列
-    if df.index.name == "Date" or df.index.name == "Datetime":
-        df = df.reset_index()
-        df.rename(columns={"Date": "date", "Datetime": "date"}, inplace=True)
-    elif "Date" in df.columns:
-        df.rename(columns={"Date": "date"}, inplace=True)
-    elif "Datetime" in df.columns:
-        df.rename(columns={"Datetime": "date"}, inplace=True)
-
-    # 确保 date 列存在
-    if "date" not in df.columns and df.index.dtype == "datetime64[ns]":
-        df = df.reset_index()
-        df.columns = ["date"] + list(df.columns[1:])
-
-    # 去掉不需要的列
+    # 保留标准列
     keep_cols = ["date", "open", "close", "high", "low", "volume"]
-    extra_cols = [c for c in df.columns if c in keep_cols]
-    df = df[extra_cols]
+    available = [c for c in keep_cols if c in df.columns]
+    df = df[available]
 
     df["date"] = pd.to_datetime(df["date"])
     df.sort_values("date", inplace=True)

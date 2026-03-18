@@ -104,7 +104,7 @@ class StockAnalyzer:
         AnalysisResult
         """
         if intervals is None:
-            intervals = [Interval.DAILY, Interval.HOURLY]
+            intervals = [Interval.DAILY]
 
         market = Market.validate(market)
         norm_symbol = normalize_symbol(symbol, market)

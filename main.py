@@ -128,7 +128,7 @@ def _run_batch_from_args(args) -> None:
 def _run_watchlist(args) -> None:
     """从自选股配置文件批量分析"""
     stocks, wl_intervals = load_watchlist(args.watchlist)
-    intervals = args.intervals if args.intervals != ["1d", "1h"] else (wl_intervals or ["1d", "1h"])
+    intervals = args.intervals if args.intervals != ["1d"] else (wl_intervals or ["1d"])
 
     print(f"从 {args.watchlist} 加载了 {len(stocks)} 只自选股")
     results = analyze_batch(stocks, intervals=intervals)
@@ -176,9 +176,9 @@ def main() -> None:
     parser.add_argument(
         "--intervals", "-i",
         nargs="+",
-        default=["1d", "1h"],
+        default=["1d"],
         choices=["1d", "1h"],
-        help="分析周期，可多选 (默认: 1d 1h)",
+        help="分析周期，可多选 (默认: 1d)",
     )
     parser.add_argument(
         "--format", "-f",

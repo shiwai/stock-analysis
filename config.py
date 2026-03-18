@@ -188,8 +188,10 @@ class DataConfig:
     """数据获取相关配置"""
     # 日线默认获取天数
     daily_lookback_days: int = 250
-    # 小时线默认回溯（yfinance 1h 最多 730 天）
+    # 小时线默认回溯天数
     hourly_lookback_days: int = 60
+    # 复权方式: None 不复权, "qfq" 前复权, "hfq" 后复权
+    adjust: str = "qfq"
 
 
 # ============================================================
